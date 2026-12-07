@@ -123,18 +123,55 @@ function get(r,...n){const ks=Object.keys(r);for(const x of n){const k=ks.find(k
 const hhmm=v=>{if(v===""||v==null)return"";if(typeof v==="number"){const m=Math.round(v/60);return String(Math.floor(m/60)%24).padStart(2,"0")+":"+String(m%60).padStart(2,"0");}return String(v).slice(0,5);};
 const rows=t=>t?t.id.map((id,i)=>{const r={};Object.keys(t).forEach(c=>r[c]=t[c][i]);return r;}):[];
 
+const inGrist=window.parent!==window&&typeof grist!=="undefined";
 let LIEUX=[], filt={type:null,q:null}, map, layer, markers=new Map(), selected=null, introDone=false;
 
-function build(actsRows,lieuxRows){
+/* ---------- Position des lieux ----------
+   1. Latitude/Longitude remplies dans Grist : on les utilise.
+   2. Sinon, une adresse : la carte la géolocalise (Géoplateforme de l'IGN, gratuite)
+      et enregistre le résultat dans Grist, pour ne plus jamais la rechercher.
+   3. Sinon : le lieu est placé dans son quartier (position approximative). */
+const CENTRE={"Cœur de Ville":[48.8975,2.2510],"Bécon":[48.9050,2.2640],"Gambetta":[48.9040,2.2560],"Faubourg de l'Arche":[48.8925,2.2395]};
+let LIEUX_TABLE=null;
+const cache=(()=>{try{return JSON.parse(localStorage.getItem("geo_cbv")||"{}");}catch(e){return {};}})();
+const saveCache=()=>{try{localStorage.setItem("geo_cbv",JSON.stringify(cache));}catch(e){}};
+async function geocode(adr){
+  const q=/courbevoie/i.test(adr)?adr:adr+", 92400 Courbevoie";
+  if(cache[q])return cache[q];
+  for(const url of["https://data.geopf.fr/geocodage/search?limit=1&q=","https://api-adresse.data.gouv.fr/search/?limit=1&q="]){
+    try{const r=await fetch(url+encodeURIComponent(q));if(!r.ok)continue;const j=await r.json();const f=j.features&&j.features[0];
+      if(f&&f.properties.score>0.4&&/courbevoie/i.test(f.properties.city||"")){const [lng,lat]=f.geometry.coordinates;cache[q]=[lat,lng];saveCache();return cache[q];}
+      return null;}catch(e){}
+  }
+  return null;
+}
+async function placeLieux(lieuxRows){
+  const parQuartier={}, maj=[];
+  for(const l of lieuxRows){
+    let lat=+get(l,"Latitude"), lng=+get(l,"Longitude");
+    if(lat&&lng){l._pos=[lat,lng];l._approx=false;continue;}
+    const adr=get(l,"Adresse");
+    if(adr){const p=await geocode(String(adr));if(p){l._pos=p;l._approx=false;maj.push([l.id,p]);continue;}}
+    const q=get(l,"Quartier");
+    if(CENTRE[q]){const i=parQuartier[q]=(parQuartier[q]||0)+1, a=i*2.39996, d=0.0011*Math.sqrt(i);
+      l._pos=[CENTRE[q][0]+d*Math.cos(a)*0.7,CENTRE[q][1]+d*Math.sin(a)];l._approx=true;}
+  }
+  // on garde dans Grist les positions trouvées grâce à l'adresse
+  if(inGrist&&LIEUX_TABLE&&maj.length){
+    try{await grist.docApi.applyUserActions(maj.map(([id,[la,ln]])=>["UpdateRecord",LIEUX_TABLE,id,{Latitude:la,Longitude:ln}]));}catch(e){}
+  }
+}
+async function build(actsRows,lieuxRows){
+  await placeLieux(lieuxRows);
   const L=new Map(lieuxRows.map(l=>[l.id,l]));
   const byLieu=new Map();
   actsRows.forEach(a=>{
     const st=get(a,"Statut"); if(st&&st!=="Validé")return;
     let lr=get(a,"Lieu"), lieu=typeof lr==="number"?L.get(lr):[...L.values()].find(l=>get(l,"Nom du lieu")===lr);
-    const lat=+(lieu&&get(lieu,"Latitude"))||+get(a,"Latitude"), lng=+(lieu&&get(lieu,"Longitude"))||+get(a,"Longitude");
+    let lat=lieu&&lieu._pos?lieu._pos[0]:+get(a,"Latitude"), lng=lieu&&lieu._pos?lieu._pos[1]:+get(a,"Longitude");
     if(!lat||!lng)return;
     const key=lieu?"l"+lieu.id:lat+","+lng;
-    if(!byLieu.has(key))byLieu.set(key,{key,nom:lieu?get(lieu,"Nom du lieu"):(typeof lr==="string"?lr:"Lieu"),quartier:(lieu&&get(lieu,"Quartier"))||get(a,"Quartier"),adresse:lieu?get(lieu,"Adresse"):"",lat,lng,acts:[]});
+    if(!byLieu.has(key))byLieu.set(key,{key,nom:lieu?get(lieu,"Nom du lieu"):(typeof lr==="string"?lr:"Lieu"),quartier:(lieu&&get(lieu,"Quartier"))||get(a,"Quartier"),adresse:lieu?get(lieu,"Adresse"):"",approx:!!(lieu&&lieu._approx),lat,lng,acts:[]});
     byLieu.get(key).acts.push({nom:get(a,"Nom de l'activite"),type:get(a,"Type")||"Autre",public:list(get(a,"Public")).join(", "),acteur:get(a,"Acteur"),
       jours:list(get(a,"Jours")).join(", "),hd:hhmm(get(a,"Heure de debut")),hf:hhmm(get(a,"Heure de fin")),freq:get(a,"Frequence"),
       gratuit:get(a,"Gratuit"),tarif:get(a,"Tarif (€)","Tarif_"),unite:get(a,"Unite du tarif"),insc:get(a,"Mode d'inscription")});
@@ -180,7 +217,7 @@ function openCard(l){
   const price=a=>a.gratuit==="Oui"||a.gratuit===true?"Gratuit":(a.tarif?`${a.tarif} €${a.unite?" / "+a.unite:""}`:"");
   const card=document.getElementById("card");
   card.innerHTML=`<div class="top"><button class="close" aria-label="Fermer">✕</button><div class="kicker">${esc(l.quartier)}</div><h2>${esc(l.nom)}</h2>
-    <div class="q">${esc(l.adresse)}${l.adresse?" · ":""}${acts.length} activité${acts.length>1?"s":""}</div></div>
+    <div class="q">${esc(l.adresse)}${l.adresse?" · ":""}${acts.length} activité${acts.length>1?"s":""}</div>${l.approx?`<div class="q" style="font-style:italic">Emplacement approximatif : dans le quartier</div>`:""}</div>
     <div class="list">${acts.map(a=>`<div class="act"><div class="n">${esc(a.nom)}</div>
       <span class="t" style="background:${(TYPES[a.type]||["#eef0f8"])[0]}">${esc(a.type)}</span>
       <div class="m">${esc(a.jours)}${a.hd?` · ${esc(a.hd)}–${esc(a.hf)}`:""}${a.public?`<br>${esc(a.public)}`:""}${a.acteur?` · ${esc(a.acteur)}`:""}</div>
@@ -227,23 +264,22 @@ function finish(){
 document.getElementById("toggle").onclick=()=>document.getElementById("panel").classList.toggle("open");
 
 /* ---------- Données ---------- */
-const inGrist=window.parent!==window&&typeof grist!=="undefined";
 async function loadGrist(){
   const tables=await grist.docApi.listTables(), t={};
   for(const id of tables){ if(/summary/i.test(id))continue; t[id]=await grist.docApi.fetchTable(id); }
   const acts=Object.values(t).find(c=>"Jours" in c&&("Heure_de_debut" in c||"Type" in c));
-  const lieux=Object.values(t).find(c=>"Nom_du_lieu" in c);
-  build(rows(acts),rows(lieux));
+  const lid=Object.keys(t).find(id=>"Nom_du_lieu" in t[id]); LIEUX_TABLE=lid;
+  await build(rows(acts),rows(t[lid]));
 }
 if(inGrist){
   grist.ready({requiredAccess:"full"});
   let first=true, timer;
   grist.onRecords(()=>{clearTimeout(timer);timer=setTimeout(async()=>{try{await loadGrist();}catch(e){return;}
     if(first){first=false;start();}else{refresh();}},300);});
-} else if(window.DEMO){ build(window.DEMO.acts,window.DEMO.lieux); start(); }
+} else if(window.DEMO){ build(window.DEMO.acts,window.DEMO.lieux).then(start); }
 else {
   fetch("data.json?t="+Date.now()).then(r=>r.json()).then(d=>{const v=Object.values(d.tables||{});
-    build(rows(v.find(c=>"Jours" in c)),rows(v.find(c=>"Nom_du_lieu" in c)));start();});
+    build(rows(v.find(c=>"Jours" in c)),rows(v.find(c=>"Nom_du_lieu" in c))).then(start);});
 }
 </script>
 </body>
